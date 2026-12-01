@@ -5,9 +5,10 @@ The token comes with each `/cli` request (from the user's JWT). Nothing is store
 on the server. No MCP tool reads a token: the MCP layer is login / logout only.
 
 Token types:
-- garth OAuth1+OAuth2: traditional flow (garth SSO → OAuth1 → OAuth2). Refresh via OAuth1 exchange.
-- DI/IT OAuth2: garmin-connector flow (web SSO → DI → IT). OAuth1 fields are empty.
-  Refresh via IT endpoint (services.garmin.com/api/oauth/token?grant_type=refresh_token).
+- garth OAuth1+OAuth2: the login flow (garth SSO → OAuth1 → OAuth2). Refresh via OAuth1 exchange.
+- DI/IT OAuth2: from the old garmin-connector logins (web SSO → DI → IT), removed in 12/2026;
+  still read because such a token may live on in a JWT. OAuth1 fields are empty.
+  Refresh via the DI endpoint (diauth.garmin.com, `_patch_di_refresh`).
   Detected by empty oauth_token in OAuth1.
 """
 
@@ -124,7 +125,7 @@ def create_client_from_tokens(
     Create Garmin client from base64-encoded garth tokens.
 
     Supports both traditional garth tokens (OAuth1+OAuth2) and
-    DI/IT tokens from garmin-connector (empty OAuth1, IT OAuth2).
+    DI/IT tokens from the old garmin-connector logins (empty OAuth1, IT OAuth2).
 
     Args:
         tokens_b64: Base64-encoded garth token string from client.garth.dumps()
@@ -146,7 +147,7 @@ def create_client_from_tokens(
         # and CLI logs reach the model through stderr: the cause stays on __cause__ only.
         raise GarminTokenError(UNREADABLE_TOKEN_MESSAGE) from e
 
-    # DI-sourced tokens: patch refresh to use IT endpoint instead of OAuth1
+    # DI-sourced tokens: patch refresh to use the DI endpoint instead of OAuth1
     if _is_di_token(client.garth):
         _patch_di_refresh(client.garth)
 

@@ -3,107 +3,17 @@ Authentication tool for Garmin MCP server.
 Allows login via MCP tool call instead of environment variables.
 Stateless: tokens are returned in response for JWT storage, not persisted to disk.
 
-Login flow:
-1. Try garmin-connector (residential proxy with Playwright + token caching)
-2. Fall back to direct garth login (works with cached tokens, fails for new logins from datacenter IPs)
+Login: a direct garth login (Garmin SSO), from the server itself.
 """
 
-import logging
-import os
-
-import requests
 from garminconnect import Garmin, GarminConnectAuthenticationError
 from garth.exc import GarthHTTPError
 
-from garmin_mcp.client_factory import create_client_from_tokens
-
-logger = logging.getLogger(__name__)
-
-GARMIN_CONNECTOR_URL = os.environ.get("GARMIN_CONNECTOR_URL", "http://garmin-connector:7860")
-# SOCKS5 proxy for Tailscale userspace networking (HF Space → homelab tunnel)
-TS_SOCKS_PROXY = os.environ.get("TS_SOCKS_PROXY", "")
-_CONNECTOR_PROXIES = (
-    {"http": TS_SOCKS_PROXY, "https": TS_SOCKS_PROXY} if TS_SOCKS_PROXY else None
-)
-
-
-def _login_via_connector(email: str, password: str) -> dict | None:
-    """
-    Try authenticating via garmin-connector (residential proxy).
-
-    Returns login result dict or None if connector is unavailable.
-    """
-    try:
-        r = requests.post(
-            f"{GARMIN_CONNECTOR_URL}/auth",
-            json={"email": email, "password": password},
-            proxies=_CONNECTOR_PROXIES,
-            timeout=90,  # Playwright login can take time
-        )
-        if r.status_code == 200:
-            data = r.json()
-            if data.get("success") and data.get("tokens"):
-                # Resolve display_name from the token
-                try:
-                    client = create_client_from_tokens(data["tokens"])
-                    profile = client.garth.connectapi(
-                        "/userprofile-service/socialProfile"
-                    )
-                    if profile:
-                        # displayName is used in Garmin API URL paths — MUST be the raw value,
-                        # even when it's a UUID. fullName ("Mathieu Morlon") causes 403.
-                        display_name = profile.get("displayName", "")
-                        full_name = (
-                            profile.get("userProfileFullName")
-                            or profile.get("fullName")
-                        )
-                    else:
-                        display_name = None
-                        full_name = None
-                except Exception:
-                    display_name = None
-                    full_name = None
-
-                return {
-                    "success": True,
-                    "message": "Login successful (via garmin-connector)",
-                    "display_name": display_name,
-                    "full_name": full_name,
-                    "tokens": data["tokens"],
-                }
-        # Connector returned an error — pass it through
-        if r.status_code in (401, 400):
-            data = r.json()
-            return {
-                "success": False,
-                "error": data.get("error", "Authentication failed"),
-                "error_category": data.get("error_category", "unknown_error"),
-            }
-    except requests.ConnectionError:
-        logger.info("garmin-connector not available at %s", GARMIN_CONNECTOR_URL)
-        return None
-    except Exception as e:
-        logger.warning("garmin-connector error: %s", e)
-        return None
-
 
 def login(email: str, password: str, user_id: str = None) -> dict:
-    """
-    Authenticate with Garmin Connect.
-
-    Tries garmin-connector first (Playwright on residential IP),
-    falls back to direct garth login.
-    """
+    """Authenticate with Garmin Connect and return the garth tokens."""
     user_id = user_id or email.replace("@", "_at_").replace(".", "_")
 
-    # 1. Try garmin-connector
-    connector_result = _login_via_connector(email, password)
-    if connector_result is not None:
-        if connector_result.get("success"):
-            connector_result["user_id"] = user_id
-        return connector_result
-
-    # 2. Fall back to direct garth login
     try:
         client = Garmin(email=email, password=password, is_cn=False)
         client.login()
@@ -163,8 +73,8 @@ def login(email: str, password: str, user_id: str = None) -> dict:
                 "error": "Authentication blocked from this location",
                 "error_category": "location_blocked",
                 "details": {
-                    "message": "Garmin blocks logins from datacenter IPs",
-                    "solution": "A garmin-connector on a residential IP is required for new logins.",
+                    "message": "Garmin refused this login from our server",
+                    "solution": "Try again later. If it lasts, Garmin blocks logins from datacenter IPs again.",
                 },
             }
         return {
