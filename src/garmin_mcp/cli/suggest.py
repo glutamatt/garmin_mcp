@@ -23,6 +23,10 @@ SYNONYMS: dict[str, tuple[str, ...]] = {
 
 _MAX_SUGGESTIONS = 4
 
+# Root commands that take a command path: `describe workouts`, `help workouts create`.
+# Typed after a group (`workouts describe`), they mean that group.
+_PATH_COMMANDS = ("describe", "help")
+
 
 def _leaves(group: click.Group, prefix: str = "") -> list[str]:
     """Every command path under `group`: `activities list`, `geographic history query`…"""
@@ -41,6 +45,8 @@ def suggestions(root: click.Group, group_path: str, word: str) -> list[str]:
 
     In order: the synonyms; commands of the same group with a close name;
     commands anywhere whose last word is close (`sleep` → `health sleep`, `history sleep`).
+    A root command that takes a command path, typed after a group, comes first with that
+    group: `workouts describe` → `describe workouts`.
     """
     group = root
     for part in group_path.split():
@@ -51,7 +57,13 @@ def suggestions(root: click.Group, group_path: str, word: str) -> list[str]:
               for name in difflib.get_close_matches(lowered, list(group.commands), n=3, cutoff=0.6)]
     leaves = _leaves(root)
     close_leaves = set(difflib.get_close_matches(lowered, [p.split()[-1] for p in leaves], n=5, cutoff=0.75))
-    found += [p for p in leaves if p.split()[-1] in close_leaves]
+    for path in leaves:
+        if path.split()[-1] not in close_leaves:
+            continue
+        if path in _PATH_COMMANDS and group_path:
+            found.insert(0, f"{path} {group_path}")
+        else:
+            found.append(path)
     return list(dict.fromkeys(found))[:_MAX_SUGGESTIONS]
 
 
