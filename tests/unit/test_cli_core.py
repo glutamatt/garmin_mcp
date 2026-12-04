@@ -711,6 +711,10 @@ class TestUnknownCommand:
         ("geographic histry query heatmap", "Did you mean: geographic history?"),
         ("help steps", "Did you mean: history daily, health stats?"),
         ("describe health stas", "Did you mean: health stats"),
+        # Seen in prod (04/12): the verb after the group
+        ("workouts describe", "No such command 'describe' in 'workouts'. Did you mean: describe workouts?"),
+        ("history help", "Did you mean: help history?"),
+        ("describe workouts help", "Did you mean: help workouts?"),
     ])
     def test_suggests_close_commands(self, command, expected):
         result = execute(command, "fake-token")
