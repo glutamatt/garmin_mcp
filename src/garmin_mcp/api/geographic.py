@@ -26,7 +26,7 @@ def analyze_activity(client: Garmin, activity_id: int, path: str) -> dict:
     — same design as `activities download`. The agent's context stays light ;
     a `pd.read_csv(path, sep='\\t', comment='#')` opens the file in one line.
 
-    Failures (Garmin download, geo-runner still waking up, geo-runner error):
+    Failures (Garmin download, geo-runner down, geo-runner error):
     see `api/geo_runner.py` and `api/contract.py`.
     """
     fit_bytes = download_fit(client, activity_id)

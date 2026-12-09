@@ -634,9 +634,6 @@ def geographic_activity(ctx, activity_id):
       4. return metadata about the file
 
     \b
-    A sleeping geo-runner is woken up and tried again for about 2 min.
-
-    \b
     Examples:
       geographic activity 22627191073
     """
