@@ -43,7 +43,7 @@ def test_latest_day_returns_none_when_db_missing(tmp_path):
 
 def test_latest_day_returns_none_on_empty_db(tmp_path):
     p = str(tmp_path / "empty.duckdb")
-    # Create empty DB with no schema (same as _ensure_user_db).
+    # An empty DB with no schema.
     duckdb.connect(p).close()
     assert geo_history.latest_day_in_db(p) is None
 
@@ -70,23 +70,17 @@ def test_latest_day_returns_max_day(tmp_path):
     assert geo_history.latest_day_in_db(p) == "2026-04-15"
 
 
-def test_ensure_user_db_creates_missing_file(tmp_path):
+def test_a_missing_user_db_is_sent_empty_and_not_created(tmp_path):
+    """geo-runner creates it: a DB made by a newer Python duckdb is unreadable there."""
     p = str(tmp_path / "nested" / "fresh.duckdb")
+    assert geo_history._read_user_db(p) == b""
     assert not os.path.exists(p)
-    geo_history._ensure_user_db(p)
-    assert os.path.exists(p)
-    # And the resulting file is openable as a DuckDB.
-    con = duckdb.connect(p, read_only=True)
-    con.close()
 
 
-def test_ensure_user_db_is_noop_when_present(tmp_path):
-    p = str(tmp_path / "exists.duckdb")
-    duckdb.connect(p).close()
-    before_mtime = os.path.getmtime(p)
-    geo_history._ensure_user_db(p)
-    # Mtime unchanged — we didn't touch the file.
-    assert os.path.getmtime(p) == before_mtime
+def test_an_existing_user_db_is_sent_as_is(tmp_path):
+    p = tmp_path / "exists.duckdb"
+    p.write_bytes(b"DB BYTES")
+    assert geo_history._read_user_db(str(p)) == b"DB BYTES"
 
 
 # ── Multipart decoder ───────────────────────────────────────────────────────

@@ -78,17 +78,17 @@ def current_user_id(client: Garmin) -> str:
 # ── Local DB introspection ──────────────────────────────────────────────────
 
 
-def _ensure_user_db(path: str) -> None:
-    """Create an empty DuckDB file at ``path`` if missing. geo-runner runs
-    the schema migration on first ingest, so we just need a valid file.
+def _read_user_db(path: str) -> bytes:
+    """The user DB file to send to geo-runner; empty when the user has none yet.
+
+    geo-runner creates a missing DB itself: only its DuckDB writes the file, so
+    the format is always one it can read. A DB created here by a newer Python
+    duckdb (2.0 → "version number 999") made every ingest fail.
     """
-    if os.path.exists(path):
-        return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    # Touching the path via duckdb.connect creates a valid empty DB file
-    # that the Rust ``duckdb`` crate can open on the geo-runner side.
-    conn = duckdb.connect(path)
-    conn.close()
+    if not os.path.exists(path):
+        return b""
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def latest_day_in_db(path: str) -> str | None:
@@ -162,7 +162,6 @@ def update(client: Garmin, limit: int = BATCH_LIMIT) -> dict:
     """
     user_id = current_user_id(client)
     path = user_db_path(user_id)
-    _ensure_user_db(path)
 
     floor = (date.today() - timedelta(days=WINDOW_DAYS)).isoformat()
     latest = latest_day_in_db(path)
@@ -228,10 +227,7 @@ def update(client: Garmin, limit: int = BATCH_LIMIT) -> dict:
             "is_caught_up": len(activities) <= limit,
         }
 
-    with open(path, "rb") as f:
-        user_db_bytes = f.read()
-
-    files = [("user_db", ("user.duckdb", user_db_bytes, "application/octet-stream"))]
+    files = [("user_db", ("user.duckdb", _read_user_db(path), "application/octet-stream"))]
     for name, body in fit_parts:
         files.append(("fits", (name, body, "application/octet-stream")))
     data = {"metadata": json.dumps(metadata)}
@@ -251,6 +247,7 @@ def update(client: Garmin, limit: int = BATCH_LIMIT) -> dict:
             f"ingest response missing parts: got {list(parts.keys())}"
         )
 
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(parts["user_db"])
 
@@ -413,14 +410,10 @@ def query(
     """
     user_id = current_user_id(client)
     path = user_db_path(user_id)
-    _ensure_user_db(path)
-
-    with open(path, "rb") as f:
-        user_db_bytes = f.read()
 
     query_obj = {"kind": kind, **(params or {})}
     files = {
-        "user_db": ("user.duckdb", user_db_bytes, "application/octet-stream"),
+        "user_db": ("user.duckdb", _read_user_db(path), "application/octet-stream"),
         "query": (
             "query.json",
             json.dumps(query_obj).encode("utf-8"),

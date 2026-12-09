@@ -1,36 +1,30 @@
 """The geo-runner client (`api/geo_runner.py`) against a fake geo-runner over real HTTP.
 
-- a sleeping Space (502/503/504, empty body, proxy page) is woken up and tried
-  again with growing waits; `Retry-After` wins when it asks for more;
-- a 50x on the POST wakes the Space up again and sends the same body again;
-- when the ~2 min budget runs out, the Space's stage says which: "geo-runner se
-  réveille…" (starting) or "geo-runner est en panne…" (down), exit 1;
-- 429 → `RateLimited`, exit 1, no retry; other errors keep their message, never empty;
+geo-runner runs on the same machine (localhost), so a call is one POST:
+- no wake-up GET, no retry, not even after a 50x;
+- no connection → "geo-runner ne répond pas…", exit 1;
+- 429 → `RateLimited`, exit 1; other errors keep their message, never empty;
 - `--output` names the data file of `geographic activity`, `geographic history
   query` and `activities download`; the answer goes to stdout.
 
-The fake server answers from a script, in order. The client's clock and sleep
-are fake: no test really waits.
+The fake server answers from a script, in order.
 """
 
-import email.utils
 import io
 import json
 import threading
-import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
 
 from garmin_mcp.api import geo_history, geo_runner
 from garmin_mcp.api.activities import download_fit
 from garmin_mcp.api.contract import RateLimited, Unavailable
 from garmin_mcp.cli import execute
 
-AWAKE = (200, {"Content-Type": "application/json"}, b'{"min_duration_s": 39}')
-WAKING = (503, {}, b"")
 TSV = "# Run 2026-01-01 — 5.00 km\nt_start\tname\n0:00:00\tparc\n0:10:00\true\n"
 
 
@@ -70,37 +64,9 @@ class FakeGeoRunner:
     def methods(self) -> list[str]:
         return [f"{method} {path.split('?')[0]}" for method, path, _ in self.requests]
 
-    def posts(self) -> list[bytes]:
-        """The POST bodies, without their multipart boundary (new at each send)."""
-        bodies = [body for method, _, body in self.requests if method == "POST"]
-        return [body.replace(body.split(b"\r\n", 1)[0], b"--BOUNDARY") for body in bodies]
-
-
-class FakeTime:
-    def __init__(self):
-        self.now = 1000.0
-        self.waits: list[float] = []
-
-    def clock(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.waits.append(seconds)
-        self.now += seconds
-
 
 @pytest.fixture
-def fake_time(monkeypatch):
-    fake = FakeTime()
-    monkeypatch.setattr(geo_runner, "_clock", fake.clock)
-    monkeypatch.setattr(geo_runner, "_sleep", fake.sleep)
-    # The Space's stage when the budget runs out (see TestSpaceStage): starting.
-    monkeypatch.setattr(geo_runner, "_space_stage", lambda: "APP_STARTING")
-    return fake
-
-
-@pytest.fixture
-def geo(monkeypatch, fake_time):
+def geo(monkeypatch):
     server = FakeGeoRunner()
     monkeypatch.setenv("GEO_RUNNER_URL", server.url + "/")
     yield server
@@ -117,132 +83,73 @@ def _post(**request):
 
 class TestBaseUrl:
     def test_from_the_environment(self, monkeypatch):
-        monkeypatch.setenv("GEO_RUNNER_URL", "http://localhost:7870/")
-        assert geo_runner.base_url() == "http://localhost:7870"
+        monkeypatch.setenv("GEO_RUNNER_URL", "http://localhost:7999/")
+        assert geo_runner.base_url() == "http://localhost:7999"
 
-    def test_production_space_by_default(self, monkeypatch):
+    def test_localhost_by_default(self, monkeypatch):
         monkeypatch.delenv("GEO_RUNNER_URL", raising=False)
-        monkeypatch.delenv("GEO_RUNNER_SPACE_ID", raising=False)
-        assert geo_runner.base_url() == "https://glutamatt-geo-runner.hf.space"
-        assert geo_runner.space_id() == "glutamatt/geo-runner"
-
-    def test_a_local_geo_runner_has_no_space(self, monkeypatch):
-        monkeypatch.setenv("GEO_RUNNER_URL", "http://localhost:7870")
-        monkeypatch.delenv("GEO_RUNNER_SPACE_ID", raising=False)
-        assert geo_runner.space_id() is None
-
-    def test_space_url_follows_hugging_face(self):
-        assert geo_runner.space_url("Some_User/my.app") == "https://some-user-my-app.hf.space"
+        assert geo_runner.base_url() == "http://127.0.0.1:7870"
 
 
-# ── Wake-up and retries ──────────────────────────────────────────────────────
+# ── One POST ─────────────────────────────────────────────────────────────────
 
 
-class TestWakeUp:
-    def test_awake_space_is_one_get_then_the_post(self, geo, fake_time):
-        geo.script = [AWAKE, analyzed()]
+class TestPost:
+    def test_one_post_and_nothing_else(self, geo):
+        geo.script = [analyzed()]
         assert _post(files={"fit": ("a.fit", b"FIT", "application/octet-stream")}).text == TSV
-        assert geo.methods() == ["GET /api/narrative-defaults", "POST /api/analyze"]
-        assert fake_time.waits == []
+        assert geo.methods() == ["POST /api/analyze"]
+        assert b"FIT" in geo.requests[0][2]
 
     @pytest.mark.parametrize("status", [502, 503, 504])
-    def test_proxy_codes_wait_more_and_more(self, geo, fake_time, status):
-        geo.script = [(status, {}, b""), (status, {}, b""), (status, {}, b""), AWAKE, analyzed()]
-        assert _post(files={"fit": ("a.fit", b"FIT", "application/octet-stream")}).ok
-        assert fake_time.waits == [3, 6, 12]
-        assert geo.methods()[-1] == "POST /api/analyze"
-        assert len(geo.posts()) == 1
-
-    def test_a_2xx_that_is_not_geo_runner_json_is_a_proxy_page(self, geo, fake_time):
-        page = (200, {"Content-Type": "text/html"}, b"<html>Space is starting</html>")
-        geo.script = [page, AWAKE, analyzed()]
-        assert _post().ok
-        assert fake_time.waits == [3]
-
-    def test_retry_after_in_seconds_wins_when_longer(self, geo, fake_time):
-        geo.script = [(503, {"Retry-After": "25"}, b""), (503, {"Retry-After": "1"}, b""), AWAKE, analyzed()]
-        assert _post().ok
-        assert fake_time.waits == [25, 6]
-
-    def test_retry_after_as_an_http_date(self, geo, fake_time):
-        when = email.utils.formatdate(time.time() + 40, usegmt=True)
-        geo.script = [(503, {"Retry-After": when}, b""), AWAKE, analyzed()]
-        assert _post().ok
-        assert 35 <= fake_time.waits[0] <= 40
-
-    def test_a_50x_on_the_post_wakes_up_again_and_sends_the_same_body(self, geo, fake_time):
-        geo.script = [AWAKE, WAKING, WAKING, AWAKE, analyzed()]
-        fit = bytes(range(256)) * 40
-        assert _post(files={"fit": ("a.fit", fit, "application/octet-stream")}).ok
-        assert geo.methods() == [
-            "GET /api/narrative-defaults", "POST /api/analyze",
-            "GET /api/narrative-defaults", "GET /api/narrative-defaults", "POST /api/analyze",
-        ]
-        first, second = geo.posts()
-        assert first == second and fit in first
-        assert fake_time.waits == [3, 6]
-
-    def test_budget_out_says_the_space_is_waking_up(self, geo, fake_time):
-        geo.script = [WAKING] * 50
-        with pytest.raises(Unavailable) as failure:
+    def test_a_50x_is_not_retried(self, geo, status):
+        geo.script = [(status, {}, b"")]
+        with pytest.raises(Unavailable, match=f"^geo-runner analyze {status}: ") as failure:
             _post()
-        assert str(failure.value).startswith("geo-runner se réveille (1-3 min), réessaie dans 60 s")
-        assert "HTTP 503" in str(failure.value)
         assert not isinstance(failure.value, RateLimited)
         assert failure.value.exit_code == 1
-        assert sum(fake_time.waits) <= geo_runner.WAKE_BUDGET_S
-        assert fake_time.waits[:5] == [3, 6, 12, 20, 20]
-        assert geo.posts() == []
+        assert geo.methods() == ["POST /api/analyze"]
 
-    def test_retry_after_past_the_budget_gives_up_at_once(self, geo, fake_time):
-        geo.script = [(503, {"Retry-After": "600"}, b"")]
-        with pytest.raises(Unavailable, match="se réveille"):
-            _post()
-        assert fake_time.waits == []
-
-    def test_the_budget_counts_the_post_retries_too(self, geo, fake_time):
-        geo.script = [AWAKE, WAKING] * 30
-        with pytest.raises(Unavailable, match="se réveille"):
-            _post()
-        assert sum(fake_time.waits) <= geo_runner.WAKE_BUDGET_S
-
-    def test_no_server_is_retried_then_waking_message(self, monkeypatch, fake_time):
+    def test_no_server_says_geo_runner_does_not_answer(self, monkeypatch):
         monkeypatch.setenv("GEO_RUNNER_URL", "http://127.0.0.1:9")
-        with pytest.raises(Unavailable, match="se réveille.*ConnectionError"):
+        with pytest.raises(Unavailable) as failure:
             _post()
-        assert fake_time.waits[:3] == [3, 6, 12]
+        message = str(failure.value)
+        assert message.startswith(geo_runner.DOWN_MESSAGE)
+        assert "geo-runner analyze: no connection to http://127.0.0.1:9: ConnectionError" in message
+        assert failure.value.exit_code == 1
+
+    def test_a_timeout_is_unavailable(self, monkeypatch):
+        def timeout(*args, **kwargs):
+            raise requests.ReadTimeout("Read timed out.")
+
+        monkeypatch.setattr(geo_runner.requests, "post", timeout)
+        with pytest.raises(Unavailable, match="^geo-runner analyze request failed: Read timed out.$"):
+            _post()
 
 
 # ── Error answers ────────────────────────────────────────────────────────────
 
 
 class TestErrorAnswers:
-    def test_429_on_the_post_is_rate_limited_and_not_retried(self, geo, fake_time):
-        geo.script = [AWAKE, (429, {}, b"")]
+    def test_429_is_rate_limited(self, geo):
+        geo.script = [(429, {}, b"")]
         with pytest.raises(RateLimited, match="geo-runner analyze 429") as failure:
             _post()
         assert failure.value.exit_code == 1
-        assert len(geo.posts()) == 1
-        assert fake_time.waits == []
 
-    def test_429_on_the_wake_up_is_rate_limited(self, geo, fake_time):
-        geo.script = [(429, {}, b"slow down")]
-        with pytest.raises(RateLimited, match="geo-runner wake-up 429: slow down"):
-            _post()
-
-    def test_geo_runner_error_json_is_the_message(self, geo, fake_time):
-        geo.script = [AWAKE, (400, {"Content-Type": "application/json"}, b'{"error": "not a FIT file"}')]
+    def test_geo_runner_error_json_is_the_message(self, geo):
+        geo.script = [(400, {"Content-Type": "application/json"}, b'{"error": "not a FIT file"}')]
         with pytest.raises(Unavailable, match="^geo-runner analyze 400: not a FIT file$"):
             _post()
-        assert len(geo.posts()) == 1
 
-    def test_an_empty_body_still_gives_a_message(self, geo, fake_time):
-        geo.script = [AWAKE, (500, {}, b"")]
+    def test_an_empty_body_still_gives_a_message(self, geo):
+        geo.script = [(500, {}, b"")]
         with pytest.raises(Unavailable, match=r"^geo-runner analyze 500: Internal Server Error \(empty body\)$"):
             _post()
 
-    def test_a_text_body_is_cut(self, geo, fake_time):
-        geo.script = [AWAKE, (500, {}, b"x" * 1000)]
+    def test_a_text_body_is_cut(self, geo):
+        geo.script = [(500, {}, b"x" * 1000)]
         with pytest.raises(Unavailable) as failure:
             _post()
         assert str(failure.value) == "geo-runner analyze 500: " + "x" * 300
@@ -303,7 +210,7 @@ def sandbox(tmp_path):
 
 class TestGeographicActivityCli:
     def test_default_file_name(self, geo, sandbox):
-        geo.script = [AWAKE, analyzed()]
+        geo.script = [analyzed()]
         result = _run("geographic activity 1", _client(), str(sandbox))
         assert result["exit_code"] == 0, result["stderr"]
         answer = json.loads(result["stdout"])
@@ -312,23 +219,23 @@ class TestGeographicActivityCli:
         assert (sandbox / "geographic_1.tsv").read_text() == TSV
 
     def test_output_names_the_tsv_and_the_answer_goes_to_stdout(self, geo, sandbox):
-        geo.script = [AWAKE, analyzed()]
+        geo.script = [analyzed()]
         result = _run("geographic activity 1 --output geo9.tsv", _client(), str(sandbox))
         assert result["exit_code"] == 0, result["stderr"]
         assert json.loads(result["stdout"])["path"] == "geo9.tsv"
         assert (sandbox / "geo9.tsv").read_text() == TSV
         assert not (sandbox / "geographic_1.tsv").exists()
 
-    def test_waking_space_is_exit_1_with_the_message_and_no_file(self, geo, sandbox):
-        geo.script = [WAKING] * 50
+    def test_geo_runner_down_is_exit_1_with_the_message_and_no_file(self, monkeypatch, sandbox):
+        monkeypatch.setenv("GEO_RUNNER_URL", "http://127.0.0.1:9")
         result = _run("geographic activity 1 --output geo9.tsv", _client(), str(sandbox))
         assert result["exit_code"] == 1
         assert result["stdout"] == ""
-        assert "geo-runner se réveille (1-3 min), réessaie dans 60 s" in result["stderr"]
+        assert geo_runner.DOWN_MESSAGE in result["stderr"]
         assert list(sandbox.iterdir()) == []
 
     def test_rate_limit_is_exit_1(self, geo, sandbox):
-        geo.script = [AWAKE, (429, {}, b"")]
+        geo.script = [(429, {}, b"")]
         result = _run("geographic activity 1", _client(), str(sandbox))
         assert result["exit_code"] == 1
         assert "geo-runner analyze 429" in result["stderr"]
@@ -353,7 +260,7 @@ class TestGeographicHistoryCli:
         return (200, {"Content-Type": "application/json"}, json.dumps(self.HEATMAP).encode())
 
     def test_query_default_file_name_encodes_the_filters(self, geo, sandbox):
-        geo.script = [AWAKE, self._heatmap()]
+        geo.script = [self._heatmap()]
         result = _run("geographic history query heatmap --since 2026-01-01", _client(), str(sandbox))
         assert result["exit_code"] == 0, result["stderr"]
         name = "geographic_history_heatmap_from2026-01-01.tsv"
@@ -361,7 +268,7 @@ class TestGeographicHistoryCli:
         assert (sandbox / name).exists()
 
     def test_query_output_names_the_tsv(self, geo, sandbox):
-        geo.script = [AWAKE, self._heatmap()]
+        geo.script = [self._heatmap()]
         result = _run("geographic history query heatmap --output places.tsv", _client(), str(sandbox))
         assert result["exit_code"] == 0, result["stderr"]
         answer = json.loads(result["stdout"])
@@ -370,7 +277,7 @@ class TestGeographicHistoryCli:
         assert "Parc A" in (sandbox / "places.tsv").read_text()
         assert [p.name for p in sandbox.iterdir()] == ["places.tsv"]
 
-    def test_update_sends_the_same_fits_again_after_a_50x(self, geo, sandbox):
+    def test_update_sends_the_fits_in_one_ingest(self, geo, sandbox):
         client = _client()
         client.get_activities_by_date.return_value = [
             {"activityId": 1, "startTimeLocal": "2026-01-01 08:00:00",
@@ -388,12 +295,12 @@ class TestGeographicHistoryCli:
                 f"--{boundary}--\r\n"
             ).encode(),
         )
-        geo.script = [AWAKE, (502, {}, b""), AWAKE, ingest]
+        geo.script = [ingest]
         result = _run("geographic history update", client, str(sandbox))
         assert result["exit_code"] == 0, result["stderr"]
         assert json.loads(result["stdout"])["runs_added"] == 1
-        first, second = geo.posts()
-        assert first == second and b"FIT DATA" in first
+        assert geo.methods() == ["POST /api/history/ingest"]
+        assert b"FIT DATA" in geo.requests[0][2]
         client.download_activity.assert_called_once()
 
 
@@ -406,98 +313,3 @@ class TestActivitiesDownloadCli:
         assert result["exit_code"] == 0, result["stderr"]
         assert json.loads(result["stdout"])["path"] == "run.csv"
         assert [p.name for p in sandbox.iterdir()] == ["run.csv"]
-
-
-# ── Starting or down: the Space's stage (issue neural-runner #100) ───────────
-
-
-class FakeHub:
-    """The Hugging Face API on localhost: `/api/spaces/<id>/runtime` answers `answer`."""
-
-    def __init__(self, status: int, body: bytes):
-        fake = self
-        self.paths: list[str] = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                fake.paths.append(self.path)
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
-
-
-@pytest.fixture
-def hub(monkeypatch):
-    hubs = []
-
-    def start(status: int = 200, stage: str | None = None, body: bytes | None = None):
-        fake = FakeHub(status, body if body is not None else json.dumps({"stage": stage}).encode())
-        hubs.append(fake)
-        monkeypatch.setattr(geo_runner, "SPACE_RUNTIME_URL", fake.url + "/api/spaces/{space_id}/runtime")
-        monkeypatch.setenv("GEO_RUNNER_SPACE_ID", "someone/geo")
-        return fake
-
-    yield start
-    for fake in hubs:
-        fake.server.shutdown()
-        fake.server.server_close()
-
-
-class TestSpaceStage:
-    """17/10: 3 × 100 s of "se réveille" while the Space was broken. The stage tells."""
-
-    @pytest.mark.parametrize("stage", ["APP_STARTING", "BUILDING", "RUNNING_APP_STARTING", "SLEEPING"])
-    def test_starting_says_try_again(self, hub, stage):
-        server = hub(stage=stage)
-        message = geo_runner._out_of_budget_message()
-        assert message.startswith(geo_runner.WAKING_MESSAGE)
-        assert stage in message
-        assert server.paths == ["/api/spaces/someone/geo/runtime"]
-
-    @pytest.mark.parametrize("stage", ["RUNTIME_ERROR", "BUILD_ERROR", "PAUSED", "STOPPED"])
-    def test_down_says_do_not_retry(self, hub, stage):
-        hub(stage=stage)
-        message = geo_runner._out_of_budget_message()
-        assert message.startswith("geo-runner est en panne : ne réessaie pas")
-        assert stage in message
-
-    def test_running_but_no_answer_is_down(self, hub):
-        hub(stage="RUNNING")
-        assert geo_runner._out_of_budget_message().startswith("geo-runner est en panne")
-
-    @pytest.mark.parametrize("status, body", [(401, b'{"error": "nope"}'), (200, b"not json"), (200, b"[]")])
-    def test_unknown_stage_says_one_more_try_then_down(self, hub, status, body):
-        hub(status=status, body=body)
-        assert geo_runner._out_of_budget_message().startswith("geo-runner ne répond pas (état du Space inconnu)")
-
-    def test_local_geo_runner_has_no_stage(self, monkeypatch):
-        monkeypatch.setenv("GEO_RUNNER_URL", "http://localhost:7870")
-        monkeypatch.delenv("GEO_RUNNER_SPACE_ID", raising=False)
-        assert geo_runner._space_stage() is None
-
-    def test_cli_down_space_is_exit_1_with_the_message(self, monkeypatch, fake_time, tmp_path):
-        """The whole command: a geo-runner that answers 503, a Space in RUNTIME_ERROR."""
-        server = FakeGeoRunner()
-        monkeypatch.setenv("GEO_RUNNER_URL", server.url)
-        monkeypatch.setattr(geo_runner, "_space_stage", lambda: "RUNTIME_ERROR")
-        server.script = [WAKING] * 20
-        sandbox = tmp_path / "session"
-        sandbox.mkdir()
-        client = Mock()
-        client.download_activity.return_value = _zip(["1_ACTIVITY.fit"])
-        with patch("garmin_mcp.cli.create_client_from_tokens", return_value=client):
-            result = execute("geographic activity 1", "token", tmp_dir=str(sandbox))
-        server.server.shutdown()
-        server.server.server_close()
-        assert result["exit_code"] == 1
-        assert "geo-runner est en panne : ne réessaie pas" in result["stderr"]
-        assert "RUNTIME_ERROR" in result["stderr"]
